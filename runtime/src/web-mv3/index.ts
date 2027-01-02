@@ -24,3 +24,4 @@ export * from './stale-cleanup.js';
 export * from './circle-to-ask-overlay.js';
 export * from './loopback-ws-bridge.js';
 export * from './connector-primitive.js';
+export * from './connector-dynamic-reflow.js';

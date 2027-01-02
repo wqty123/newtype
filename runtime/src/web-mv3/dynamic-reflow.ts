@@ -23,8 +23,8 @@ import {
 export const DYNAMIC_REFLOW_PROTOCOL = 'newtype.web-mv3.dynamic-reflow.v1' as const;
 export const DYNAMIC_REFLOW_FRAME_BUDGET_MS = 16.7;
 
-export type DynamicReflowReason = 'initial' | 'resize' | 'mutation' | 'manual';
-export type DynamicReflowScheduleKind = 'microtask' | 'sync';
+export type DynamicReflowReason = 'initial' | 'resize' | 'mutation' | 'scroll' | 'manual';
+export type DynamicReflowScheduleKind = 'microtask' | 'sync' | 'raf';
 
 export interface DynamicReflowConfig {
   readonly size: { readonly width: number; readonly height: number };
@@ -67,6 +67,8 @@ export interface DynamicReflowStats {
   readonly lastReflowMs: number | null;
   readonly lastEventToReflowMs: number | null;
   readonly lastPlacement: ZeroOcclusionPlacementResult | null;
+  readonly layoutReadCount: number;
+  readonly unavailableCount: number;
 }
 
 export interface DynamicReflowWindowLike {
@@ -101,6 +103,12 @@ export interface CreateDynamicReflowControllerOptions {
   readonly scheduleKind?: DynamicReflowScheduleKind;
   readonly now?: () => number;
   readonly queueMicrotask?: (callback: () => void) => void;
+  /** Opt-in document scroll listening (window capture, passive). */
+  readonly observeScroll?: boolean;
+  readonly requestAnimationFrame?: (callback: (time: number) => void) => number;
+  readonly cancelAnimationFrame?: (handle: number) => void;
+  /** Called when readLayout returns no usable layout; last signature is reset for restoration. */
+  readonly onUnavailable?: () => void;
 }
 
 export interface DynamicReflowController {
@@ -168,11 +176,28 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
   let pendingReason: DynamicReflowReason | null = null;
   let pendingAt: number | null = null;
   let microtaskQueued = false;
+  let rafHandle: number | null = null;
+  let layoutReadCount = 0;
+  let unavailableCount = 0;
+  let wasUnavailable = false;
 
   const run = (reason: DynamicReflowReason, eventAt: number | null): DynamicReflowUpdate | null => {
     const started = now();
-    const layout = options.readLayout();
-    if (layout === null || layout === undefined) return null;
+    let layout: DynamicReflowLayout | null = null;
+    layoutReadCount += 1;
+    try { layout = options.readLayout(); } catch { layout = null; }
+    if (layout === null || layout === undefined) {
+      if (!wasUnavailable) {
+        wasUnavailable = true;
+        unavailableCount += 1;
+        try { options.onUnavailable?.(); } catch { /* cleanup must not break reflow */ }
+      }
+      // Forget the last placement so a re-shown anchor with identical geometry still restores.
+      lastSignature = null;
+      lastPlacement = null;
+      return null;
+    }
+    wasUnavailable = false;
     const signature = layoutSignature(layout);
     if (lastSignature !== null && signature === lastSignature && lastPlacement !== null) {
       skippedCount += 1;
@@ -237,6 +262,19 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
     const at = now();
     if (pendingAt === null || at < pendingAt) pendingAt = at;
     if (scheduleKind === 'sync') { flushPending(); return; }
+    if (scheduleKind === 'raf') {
+      if (rafHandle !== null) return;
+      const requestFrame = options.requestAnimationFrame
+        ?? ((callback: (time: number) => void): number => (globalThis as unknown as {
+          requestAnimationFrame: (callback: (time: number) => void) => number;
+        }).requestAnimationFrame(callback));
+      rafHandle = requestFrame(() => {
+        rafHandle = null;
+        if (!running) return;
+        flushPending();
+      });
+      return;
+    }
     if (microtaskQueued) return;
     microtaskQueued = true;
     enqueue(() => {
@@ -246,6 +284,7 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
   };
 
   const onResize = (): void => { schedule('resize'); };
+  const onScroll = (): void => { schedule('scroll'); };
   const onMutation = (records?: readonly unknown[]): void => {
     if (Array.isArray(records) && options.ignoreMutation && records.every((record) => options.ignoreMutation!(record))) return;
     schedule('mutation');
@@ -256,6 +295,7 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
       if (running) return lastUpdate;
       running = true;
       options.window.addEventListener('resize', onResize, { passive: true });
+      if (options.observeScroll) options.window.addEventListener('scroll', onScroll, { passive: true, capture: true });
       if (options.mutationObserver) {
         observer = new options.mutationObserver((records) => onMutation(records));
         try {
@@ -271,8 +311,13 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
       if (!running) return;
       running = false;
       try { options.window.removeEventListener('resize', onResize); } catch { /* ignore */ }
+      if (options.observeScroll) { try { options.window.removeEventListener('scroll', onScroll, { capture: true }); } catch { /* ignore */ } }
       try { observer?.disconnect(); } catch { /* ignore */ }
       observer = null;
+      if (rafHandle !== null) {
+        try { options.cancelAnimationFrame?.(rafHandle); } catch { /* ignore */ }
+        rafHandle = null;
+      }
       pendingReason = null;
       pendingAt = null;
       microtaskQueued = false;
@@ -280,10 +325,14 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
     request(reason: DynamicReflowReason = 'manual'): void { schedule(reason); },
     flush(reason: DynamicReflowReason = 'manual'): DynamicReflowUpdate | null {
       pendingReason = null; pendingAt = null; microtaskQueued = false;
+      if (rafHandle !== null) {
+        try { options.cancelAnimationFrame?.(rafHandle); } catch { /* ignore */ }
+        rafHandle = null;
+      }
       return run(reason, null);
     },
     stats(): DynamicReflowStats {
-      return { running, revision, updateCount, skippedCount, eventCount, lastReason, lastUpdate, lastReflowMs, lastEventToReflowMs, lastPlacement };
+      return { running, revision, updateCount, skippedCount, eventCount, lastReason, lastUpdate, lastReflowMs, lastEventToReflowMs, lastPlacement, layoutReadCount, unavailableCount };
     },
   };
 }
